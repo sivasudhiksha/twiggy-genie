@@ -1,10 +1,15 @@
 import os
+import json
 import uvicorn
 from pydantic import BaseModel
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 import core
+
+from pathlib import Path
+
+WEB = Path(__file__).parent / "web"
 
 class Dish(BaseModel):
     id: str; restaurant_id: str; restaurant: str; name: str; veg_type: str; jain_friendly: bool
@@ -80,6 +85,39 @@ api("/api/auth/login")(lambda r, b: {"token": core.login(b["email"], b["password
 api("/api/eval/token")(lambda r, b: {"token": core.signup(f"eval-{os.urandom(8).hex()}@test", os.urandom(16).hex(), b)})
 api("/api/profile", "GET")(lambda r, b: core.profile(auth(r)))
 api("/api/profile", "PUT")(lambda r, b: core.set_profile(auth(r), b) or core.profile(auth(r)))
+api("/api/cart", "GET")(lambda r, b: core.cart(auth(r)))
+api("/api/orders/{order_id}", "GET")(lambda r, b: core.track(auth(r), r.path_params["order_id"]))
+
+@mcp.custom_route("/api/chat", methods=["POST"])
+async def chat(req):
+    try:
+        body = await req.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "request body must be a JSON object"}, 400)
+        uid = auth(req)
+        token = bearer(req)
+    except PermissionError:
+        return JSONResponse({"error": "unauthorized"}, 401)
+    except (ValueError, KeyError, TypeError) as e:
+        return JSONResponse({"error": str(e)}, 400)
+    from genie import stream_chat
+    async def events():
+        async for event in stream_chat(uid, token, body):
+            yield "data: " + json.dumps(event, ensure_ascii=True) + "\n\n"
+    return StreamingResponse(events(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+@mcp.custom_route("/", methods=["GET"])
+async def index(req):
+    return FileResponse(WEB / "index.html")
+
+@mcp.custom_route("/app.js", methods=["GET"])
+async def app_js(req):
+    return FileResponse(WEB / "app.js", media_type="text/javascript")
+
+@mcp.custom_route("/style.css", methods=["GET"])
+async def style_css(req):
+    return FileResponse(WEB / "style.css", media_type="text/css")
 
 class RequireToken:
     def __init__(self, app): self.app = app

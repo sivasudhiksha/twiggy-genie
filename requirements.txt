@@ -2,3 +2,5 @@ mcp>=1.12,<2
 uvicorn
 httpx
 pytest
+google-genai>=1.0,<2
+python-dotenv>=1.0,<2

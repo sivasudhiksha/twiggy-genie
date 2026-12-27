@@ -11,6 +11,7 @@ db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE, pw TEXT, profile TEXT);
 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, user_id INT, expires REAL);
+CREATE TABLE IF NOT EXISTS chat_safety(user_id INT PRIMARY KEY, allergens TEXT NOT NULL, diet TEXT);
 CREATE TABLE IF NOT EXISTS cart(user_id INT, dish_id TEXT, qty INT, PRIMARY KEY(user_id,dish_id));
 CREATE TABLE IF NOT EXISTS previews(id TEXT PRIMARY KEY, user_id INT, digest TEXT, expires REAL, used INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS warnings(user_id INT, digest TEXT, PRIMARY KEY(user_id,digest));
@@ -19,6 +20,31 @@ CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, user_id INT, body TEXT, c
 FLOW = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
 STEP = float(os.getenv("STEP_SECONDS", "30"))
 sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
+ALLERGEN_ALIASES = {
+    "peanut": {"peanut", "groundnut", "nut"},
+    "tree_nut": {"tree nut", "almond", "cashew", "walnut", "pecan", "pistachio", "hazelnut", "nut"},
+    "dairy": {"dairy", "milk", "lactose", "butter", "cheese"},
+    "egg": {"egg"},
+    "gluten": {"gluten", "wheat"},
+    "shellfish": {"shellfish", "shrimp", "prawn", "crab", "lobster"},
+    "soy": {"soy", "soya"},
+}
+
+def normalize_allergens(values):
+    aliases = {
+        alias.replace(" ", "_"): canonical
+        for canonical, names in ALLERGEN_ALIASES.items()
+        for alias in names
+    }
+    normalized = set()
+    for value in values or []:
+        name = str(value).strip().lower().replace("-", " ").replace(" ", "_")
+        name = name.rstrip("s")
+        if name in ("nut", "nuts"):
+            normalized.update(("peanut", "tree_nut"))
+        else:
+            normalized.add(aliases.get(name, name))
+    return sorted(normalized)
 
 def _scrypt(pw, salt):
     return salt + ":" + hashlib.scrypt(pw.encode(), salt=salt.encode(), n=2**14, r=8, p=1).hex()
@@ -30,7 +56,7 @@ def clean_profile(p):
         raise ValueError("diet must be veg|jain|eggetarian|nonveg and city a served city")
     local = [r for r in R.values() if r["city"] == city]
     return {"diet": diet, "city": city, "budget": float(p.get("budget", 500)),
-            "allergens": [str(a).strip().lower().replace(" ", "_").rstrip("s") for a in p.get("allergens", [])],
+            "allergens": normalize_allergens(p.get("allergens", [])),
             "address": p.get("address") or f"{city} centre",
             "lat": float(p.get("lat", sum(r["lat"] for r in local) / len(local))),
             "lng": float(p.get("lng", sum(r["lng"] for r in local) / len(local)))}
@@ -59,7 +85,34 @@ def user_for(token):
     return row and row["user_id"]
 
 def profile(uid):
-    return json.loads(db.execute("SELECT profile FROM users WHERE id=?", (uid,)).fetchone()["profile"])
+    p = json.loads(db.execute("SELECT profile FROM users WHERE id=?", (uid,)).fetchone()["profile"])
+    p["allergens"] = normalize_allergens(p.get("allergens", []))
+    restrictions = db.execute("SELECT allergens,diet FROM chat_safety WHERE user_id=?", (uid,)).fetchone()
+    if restrictions:
+        p["allergens"] = sorted(
+            set(p["allergens"]) | set(normalize_allergens(json.loads(restrictions["allergens"])))
+        )
+        if restrictions["diet"]:
+            ranks = {"nonveg": 0, "eggetarian": 1, "veg": 2, "jain": 3}
+            if ranks[restrictions["diet"]] > ranks[p["diet"]]:
+                p["diet"] = restrictions["diet"]
+    return p
+
+def record_chat_safety(uid, allergens=(), diet=None):
+    """Persist restrictions disclosed in chat so every commerce tool enforces them."""
+    row = db.execute("SELECT allergens,diet FROM chat_safety WHERE user_id=?", (uid,)).fetchone()
+    stored_allergens = set(json.loads(row["allergens"])) if row else set()
+    stored_allergens.update(normalize_allergens(allergens))
+    stored_diet = row["diet"] if row else None
+    if diet:
+        diet = str(diet).lower().replace("-", "")
+        ranks = {"nonveg": 0, "eggetarian": 1, "veg": 2, "jain": 3}
+        if diet not in ranks:
+            raise ValueError("unknown chat diet restriction")
+        if not stored_diet or ranks[diet] > ranks[stored_diet]:
+            stored_diet = diet
+    db.execute("INSERT OR REPLACE INTO chat_safety VALUES(?,?,?)",
+               (uid, json.dumps(sorted(stored_allergens)), stored_diet))
 
 def set_profile(uid, p):
     db.execute("UPDATE users SET profile=? WHERE id=?", (json.dumps(clean_profile(p)), uid))

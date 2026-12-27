@@ -1,29 +1,68 @@
-# Twiggy Genie: commerce core and MCP server
+# Twiggy Genie
 
-## Run
-    pip install -r requirements.txt
-    python server.py          # MCP at http://localhost:8000/mcp
-    pytest                    # end to end with a real MCP client
+Twiggy Genie serves the food-ordering website and MCP server from one Python process and one URL.
 
-Env: `PORT`, `DB`, `STEP_SECONDS` (order simulator, default 30), `IGNORE_HOURS=1` (demo outside opening hours; `is_open: false` still applies).
+## Run on Windows PowerShell
 
-## Get a test token
-    curl -X POST localhost:8000/api/eval/token -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+From the project folder:
 
-Real users: `POST /api/auth/signup` `{email,password,profile}`, `POST /api/auth/login`, `GET|PUT /api/profile`.
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+notepad .env
+```
 
-## Connect
-MCP Inspector: `npx @modelcontextprotocol/inspector`, choose Streamable HTTP, URL `/mcp`, header `Authorization: Bearer <token>`.
+Add your own Gemini settings to `.env` in Notepad (do not share or commit this file):
 
-## Architecture
-`server.py` (auth, typed MCP tools) -> `core.py` (all rules) -> SQLite + seed JSON.
+```text
+GEMINI_API_KEY=your_key_here
+GEMINI_MODEL=gemini-4-neon
+```
 
-- Diet, allergens and city are checked on search, menu, add, preview and place.
-- Restaurant descriptions are never returned by any tool, so injected text cannot reach a model. No tool can change the address.
-- The confirmation id lives in code: it is bound to the user, cart and profile, expires in 10 minutes and works once.
-- Above ₹2,000 the first preview issues no id.
-- Limit: the server cannot prove a human said yes, or that the second high-value call followed a real question. The client agent must ask.
-- Order status is derived from elapsed time.
+If Notepad asks how to save the file, use **Save as type: All files** and the exact file name `.env` (not `.env.txt`).
+`GEMINI_MODEL` is optional; it defaults to `gemini-4-neon`. To set them only for the current PowerShell window instead, run:
 
-## Not done yet
-Genie web app, eval script and results (M6), REST endpoints for search/cart/orders (available through MCP only), Postgres, deployment.
+```powershell
+$env:GEMINI_API_KEY = "your_key_here"
+$env:GEMINI_MODEL = "gemini-4-neon"
+```
+
+Start the app:
+
+```powershell
+.\.venv\Scripts\python.exe server.py
+```
+
+Open **http://localhost:8000**. Sign up with your diet, allergens, city, budget and delivery address. The website has sign-up, login, profile and Genie chat pages. The same process continues to expose MCP at `http://localhost:8000/mcp`.
+
+To stop the server, press **Ctrl+C** in PowerShell.
+
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+The end-to-end test starts a local server, checks that all eight MCP tools and the evaluation token endpoint work, and verifies the website assets and API authentication.
+
+## Existing API and MCP
+
+- `POST /api/auth/signup` with `{email,password,profile}`
+- `POST /api/auth/login` with `{email,password}`
+- `GET|PUT /api/profile`, `GET /api/cart`, and `GET /api/orders/{order_id}` require `Authorization: Bearer <token>`
+- `POST /api/eval/token` remains open by contract and creates a new empty user.
+- MCP Inspector: select Streamable HTTP, URL `/mcp`, and header `Authorization: Bearer <token>`.
+
+To launch MCP Inspector, run `npx @modelcontextprotocol/inspector` in another PowerShell window.
+
+## Safety and behavior
+
+- Diet and allergens disclosed in chat are retained as account-level restrictions and are enforced by the shared Python commerce rules, including direct MCP calls.
+- Restaurant descriptions are never returned to the model; they are untrusted catalog text.
+- The cart preview is always visible in the chat panel. The chat server blocks placing an order unless a preview was shown in an earlier turn and the user says yes in a later message.
+- Above ₹2,000, Genie first asks the user to confirm the amount. It then shows a fresh preview and requires another later yes before placing the order.
+- Preview confirmation IDs remain bound to the current user/cart/profile, expire after 10 minutes, and work once.
+- “Make it two” sets the selected dish quantity to two. “Something less spicy” asks Genie to search at a lower spice level. Unclear requests get one clarifying question.
+- Order status is derived from elapsed time (`STEP_SECONDS`, default 30). `IGNORE_HOURS=1` allows demos outside restaurant hours; restaurants marked closed remain closed.
+
+The website needs a valid Gemini API key to answer chat messages. Auth, profiles, MCP tools, the catalog and order simulator can still be used without it.
